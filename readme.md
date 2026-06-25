@@ -1,136 +1,182 @@
-- Похожие слова
-- Синонимы
-- Слова из той же темы
-- Фразы, которые часто используются рядом
-- Группировка слов по темам автоматически
-- Умный поиск по своей базе слов
-- Генерация упражнений на основе похожих слов
-- Поиск “похожих ошибок” пользователя
-- Персональный словарь с контекстом
-- Рекомендация следующего слова для изучения
-- Поиск примеров из реальных материалов
+# Dictionary TG
 
+Dictionary TG is a personal English vocabulary learning system built around a Telegram bot, a Go REST API, background workers, and a React web interface. The project stores user vocabulary, enriches words with AI-generated learning metadata, indexes vocabulary semantically with embeddings, and generates review and exercise flows.
 
-1. WordEntry
-    - слово
-    - перевод
-    - объяснение
-    - пример
-    - user note
+## Screenshots
 
-2. UserMistake
-    - неправильное предложение
-    - исправленное предложение
-    - объяснение ошибки
+<p>
+  <img src="assets/main.png" alt="Main screen" width="180">
+  <img src="assets/global_voc.png" alt="Global vocabulary screen" width="180">
+  <img src="assets/quiz.png" alt="Quiz screen" width="180">
+  <img src="assets/correct_answer.png" alt="Correct answer screen" width="180">
+  <img src="assets/exam_sett.png" alt="Exam settings screen" width="180">
+</p>
 
-3. Exercise
-    - вопрос
-    - правильный ответ
-    - тема
-    - уровень
+## Core Capabilities
 
-4. TextChunk
-    - кусок статьи / диалога / субтитров
-    - уровень
-    - тема
+- Personal vocabulary storage with translation, explanation, examples, level, topic, and notes.
+- Global lexical dictionary reused across users as a canonical source for already enriched words.
+- Semantic search over personal and global vocabulary using OpenAI embeddings and pgvector.
+- Telegram bot commands for adding words, searching, generating exercises, and scheduling reviews.
+- REST API for the web app, including vocabulary CRUD, import, search, exercises, exams, metrics, and review scheduling.
+- Background enrichment pipeline that fills missing word metadata through OpenAI and reindexes embeddings.
+- Exercise checking with local deterministic validation plus optional LLM grammar and feedback checks.
+- Spaced-review scheduling with ease factor, repetition count, review interval, and due reminders.
 
-MVP 1: Добавление слова
-MVP 2: Умный поиск
-MVP 3: Повторение слов
-MVP 4: Похожие слова
-MVP 5: Упражнения по теме
+## Architecture
 
+The backend follows a ports-and-adapters structure:
 
-То есть у тебя будет одна база:
-
-users
-words
-reviews
-mistakes
-exercises
-text_chunks
-
-## Запуск Telegram bot MVP
-
-Нужны:
-
-- Go
-- Docker
-- Telegram bot token от BotFather
-- OpenAI API key
-- OpenAI embedding model `text-embedding-3-small`
-- OpenAI chat model `gpt-5.4-mini`
-- OpenAI fast model `gpt-5.4-nano` для простых классификаций
-
-Поднять Postgres с pgvector и Redis:
-
-```bash
-docker compose up -d postgres redis
+```text
+cmd/*
+  -> internal/httpapi, internal/infra/telegram, internal/worker
+  -> internal/app/commands and internal/app/exercise
+  -> internal/domain
+  -> internal/ports
+  -> internal/infra/postgres, internal/infra/redis, internal/infra/openai
 ```
 
-Создать env:
+Main responsibilities:
 
-```bash
-cp .env.example .env
+- `internal/domain`: core entities such as `WordEntry`, `LexicalItem`, `Exercise`, `ReviewItem`, `TextChunk`, and grammar/mistake models.
+- `internal/ports`: repository, vector index, embedding, enrichment, queue, and checker interfaces.
+- `internal/app`: use cases for adding words, searching, generating exercises, reviewing words, ingestion, and answer checking.
+- `internal/infra/postgres`: PostgreSQL repositories, migrations, pgvector storage, and vector search implementation.
+- `internal/infra/redis`: Redis Stream queue for asynchronous word enrichment jobs.
+- `internal/infra/openai`: OpenAI adapters for embeddings, word enrichment, translation, similarity judging, and exercise checking.
+- `internal/infra/telegram`: Telegram bot handlers and semantic answer handling.
+- `internal/httpapi`: REST API used by the React frontend.
+- `frontend`: Telegram-style web application built with React, TypeScript, Vite, and Tailwind CSS.
+
+## Data Flow
+
+### Add word
+
+```text
+Telegram bot or REST API
+  -> AddWordUseCase
+  -> lexical_items lookup
+  -> word_entries save
+  -> embedding text builder
+  -> OpenAI embeddings
+  -> pgvector upsert
+  -> Redis enrichment job if metadata is incomplete
 ```
 
-Минимальные OpenAI-настройки:
+When a word is added, the system first checks the global `lexical_items` table. If metadata already exists, it is reused. If fields are missing, the word is saved immediately and a Redis Stream job is created so the enrichment worker can fill translation, explanation, example, CEFR level, and topic later.
 
-```env
-OPENAI_API_KEY=...
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-OPENAI_CHAT_MODEL=gpt-5.4-mini
-OPENAI_FAST_MODEL=gpt-5.4-nano
-EMBEDDING_DIMENSIONS=1024
+### Search
+
+```text
+Query
+  -> OpenAI embedding
+  -> pgvector cosine search
+  -> filters by user/global scope, entity type, level, topic, language
+  -> score threshold and deduplication
 ```
 
-Если база уже запускалась с другой размерностью embeddings, пересоздай semantic index:
+Search supports `user_only`, `global_only`, and `mixed` modes. Mixed search combines the current user's vocabulary with global lexical items.
 
-```bash
-docker compose exec postgres psql -U dictionary -d dictionary -c "DROP TABLE IF EXISTS embeddings;"
+### Exercise checking
+
+```text
+Answer
+  -> local tokenizer and word-form normalization
+  -> required-word validation
+  -> minimum length and keyword-only checks
+  -> inappropriate-token check
+  -> optional LLM grammar/feedback check
+  -> merged result
 ```
 
-`word_entries` при этом не удаляются: `embeddings` является пересоздаваемым индексом.
+For Telegram sentence exercises, missing required words can be accepted through semantic alternatives. The bot embeds the required word and candidate answer tokens, compares cosine similarity, and accepts alternatives above the configured threshold.
 
-По умолчанию используется `EMBEDDING_DIMENSIONS=1024`, потому что pgvector HNSW index не поддерживает вектора больше 2000 dimensions.
+## Technologies
 
-Заполнить `.env`, затем запустить:
+Backend:
 
-```bash
-set -a
-source .env
-set +a
-go run ./cmd/bot
-```
+- Go `1.25`
+- Standard `net/http` router
+- `pgx/v5` for PostgreSQL access
+- PostgreSQL 16 with `pgvector`
+- Redis 7 Streams for background queues
+- OpenAI API for embeddings, enrichment, translation, and LLM-based checks
+- Telegram Bot API via `github.com/go-telegram-bot-api/telegram-bot-api/v5`
+- Docker and Docker Compose
 
-Или запустить основной набор сервисов через Docker Compose:
+Frontend:
 
-```bash
-docker compose up -d bot reindex-worker enrichment-worker
-```
+- React 19
+- TypeScript 5
+- Vite 6
+- Tailwind CSS
+- Lucide React icons
 
-В Docker Compose приложение собирается из `Dockerfile`, а контейнеры ходят к инфраструктуре по service names: `postgres`, `redis`.
-`translation-worker` не входит в обычный запуск, чтобы массовый перевод через OpenAI не стартовал случайно:
+Infrastructure:
 
-```bash
-docker compose --profile translation up -d translation-worker
-```
+- `pgvector/pgvector:pg16`
+- `redis:7-alpine`
+- Multi-binary Alpine Docker image for `bot`, `api`, `worker`, `reindex-worker`, `enrichment-worker`, `translation-worker`, and `ingest-json`
 
-Если нужен старый combined worker с control endpoint:
+## Algorithms and Implementation Details
 
-```bash
-docker compose --profile combined up -d worker
-```
+- Embedding construction: each entity is converted into labeled text fields before embedding, for example `Word`, `Translation`, `Meaning`, `Example`, `Topic`, and `Level`.
+- Vector similarity: pgvector cosine distance is used as `1 - (embedding <=> query)`.
+- Approximate nearest neighbor index: embeddings are indexed with pgvector HNSW using `vector_cosine_ops`.
+- Search thresholds: word search filters low-confidence results with a minimum similarity score.
+- Similar-word detection: newly added words are compared against the user's existing word vectors, filtered by score, deduplicated by normalized word text, and optionally confirmed by an LLM similarity judge.
+- Answer normalization: English tokens are extracted with a regex and normalized for common inflections such as plural `s/es`, `ies -> y`, `ing`, and `ed`.
+- Sentence validation: answers must use required words, meet a minimum word count, avoid keyword-only responses, and pass inappropriate-token checks.
+- Semantic alternatives: Telegram sentence answers can use semantically close alternatives; embeddings are compared with cosine similarity and accepted above the alternative threshold.
+- Translation similarity: Telegram translation answers can be compared semantically through embedding cosine similarity instead of exact string matching.
+- Review scheduling: review items track `ease_factor`, `interval`, `repetitions`, `last_reviewed_at`, and `due_at`; scores such as `easy`, `good`, `hard`, and `again` adjust the next interval.
+- Background enrichment: incomplete words are queued in Redis Streams and processed asynchronously, keeping user-facing add-word operations fast.
+- Reindexing: source-of-truth entities are periodically converted back into embedding documents and upserted into the rebuildable `embeddings` index.
 
-При старте бот сам создаст:
+## Storage Model
+
+The application creates and maintains these main tables:
 
 - `users`
 - `word_entries`
+- `lexical_items`
+- `lexical_translation_outbox`
+- `content_sources`
+- `text_chunks`
+- `exercises`
+- `exercise_answer_results`
+- `exam_results`
+- `review_items`
 - `embeddings`
-- pgvector extension и индексы
+- `embedding_jobs`
 
-Команды в Telegram:
+`word_entries`, `lexical_items`, and other domain tables are the source of truth. The `embeddings` table is a rebuildable semantic index.
+
+## REST API
+
+Primary endpoints:
+
+```text
+GET    /api/health
+GET    /api/words
+POST   /api/words
+PATCH  /api/words/{id}
+DELETE /api/words/{id}
+POST   /api/import/words
+POST   /api/lexical/{id}/like
+GET    /api/search?q=...&mode=mixed
+POST   /api/exercises/generate
+POST   /api/exercises/check
+POST   /api/learn-new/generate
+POST   /api/learn-new/answer
+POST   /api/exams/completed
+GET    /api/metrics
+GET    /api/reviews/due
+POST   /api/reviews/{wordID}/schedule
+POST   /api/reviews/{reviewID}/score
+```
+
+## Telegram Commands
 
 ```text
 /start
@@ -143,72 +189,43 @@ docker compose --profile combined up -d worker
 /review_word negotiate
 ```
 
-При `/add` бот автоматически заполнит пустые поля `translation`, `explanation`, `example`, `level` и `topic` через OpenAI chat-модель. Если ты передал поле вручную, оно не перезаписывается.
-Перед обращением к OpenAI `/add` сначала смотрит в общую базу `lexical_items`; если слово уже есть там, использует его как canonical source.
-Если данных не хватает, `/add` быстро сохраняет слово и кладет задачу дозаполнения в Redis Stream. Worker позже дозаполнит слово через OpenAI и переиндексирует embeddings.
+## Running Locally
 
-`/exercise` без аргументов берет самое старое и самое новое слово из твоего словаря и просит написать одно английское предложение с ними.
-Задание смешивает английскую инструкцию, русский смысл и пары `word - перевод`.
-Если вместо целевого слова использовано близкое по смыслу слово, бот сравнит его через embeddings; достаточно близкая альтернатива принимается и автоматически добавляется в словарь.
-Такая альтернатива также сохраняется в общую базу `lexical_items`, чтобы следующие пользователи и будущие упражнения могли переиспользовать ее.
-
-`/exercise <query>` и `/exersize <query>` ищут ближайшее слово в твоем словаре и создают простое translation exercise.
-
-`/review_word` ищет ближайшее слово и ставит его на повторение на следующий день.
-
-## Backend workers
-
-Пользователь не управляет общей базой напрямую. Backend workers обрабатывают фоновые задачи:
-
-- `word_entries`
-- `lexical_items`
-- Redis Stream `word_enrichment_jobs`
-
-Для локальной разработки можно оставить combined worker, который запускает reindex, enrichment и control endpoint в одном процессе:
+Start PostgreSQL with pgvector and Redis:
 
 ```bash
-go run ./cmd/worker
+docker compose up -d postgres redis
 ```
 
-Для более микросервисного запуска те же задачи можно поднять отдельными процессами:
-
-```bash
-go run ./cmd/reindex-worker
-go run ./cmd/enrichment-worker
-go run ./cmd/translation-worker
-```
-
-`reindex-worker` переиндексирует source-of-truth таблицы в `embeddings`.
-`enrichment-worker` читает Redis Stream `word_enrichment_jobs`, дозаполняет слова через OpenAI и обновляет `lexical_items`.
-`translation-worker` переводит `lexical_items` без `translation` через OpenAI и запускается сразу при старте dedicated процесса; `TRANSLATION_ENABLED` нужен только для автозапуска translation loop внутри combined worker.
-
-Настройки:
+Required environment variables:
 
 ```env
-REINDEX_INTERVAL=10m
-REINDEX_LIMIT=500
-EMBEDDING_BATCH_SIZE=64
+POSTGRES_PASSWORD=dictionary
+DATABASE_URL=postgres://dictionary:dictionary@localhost:5432/dictionary?sslmode=disable
 REDIS_ADDR=localhost:6379
-WORD_ENRICHMENT_STREAM=word_enrichment_jobs
-WORD_ENRICHMENT_GROUP=word_enrichment_workers
-WORKER_CONSUMER=worker-1
-WORKER_CONTROL_ADDR=127.0.0.1:8081
+TELEGRAM_BOT_TOKEN=...
+OPENAI_API_KEY=...
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+OPENAI_CHAT_MODEL=gpt-5.4-mini
+OPENAI_FAST_MODEL=gpt-5.4-nano
+OPENAI_TRANSLATION_MODEL=gpt-5.4-nano
+EMBEDDING_DIMENSIONS=1024
 ```
 
-Workers делают `upsert` в `embeddings`, дозаполняют слова из Redis Stream и обновляют global `lexical_items`; обычные таблицы остаются source of truth.
-
-## REST API и веб-морда
-
-REST API запускается отдельным процессом:
+Run the Telegram bot:
 
 ```bash
-set -a
-source .env
-set +a
+go run ./cmd/bot
+```
+
+Run the REST API:
+
+```bash
 go run ./cmd/api
 ```
 
-По умолчанию API слушает `127.0.0.1:8080`. Для локальной веб-морды:
+Run the frontend:
 
 ```bash
 cd frontend
@@ -216,141 +233,41 @@ npm install
 npm run dev
 ```
 
-Vite проксирует `/api/*` на `http://127.0.0.1:8080`, поэтому фронтенд ходит в Go API без отдельной настройки. В Docker Compose API можно поднять так:
+Run the main Docker Compose services:
 
 ```bash
-docker compose up -d api reindex-worker enrichment-worker
+docker compose up -d bot api reindex-worker enrichment-worker
 ```
 
-Основные REST endpoints:
-
-```text
-GET    /api/words
-POST   /api/words
-PATCH  /api/words/{id}
-DELETE /api/words/{id}
-POST   /api/import/words
-GET    /api/search?q=...&mode=mixed
-POST   /api/exercises/generate
-POST   /api/exercises/check
-GET    /api/metrics
-GET    /api/reviews/due
-POST   /api/reviews/{wordID}/schedule
-POST   /api/reviews/{reviewID}/score
-```
-
-`/api/exercises/generate` принимает JSON с настройками экзамена:
-
-```json
-{"mode":"translation|make_sentence|audition|mixed","difficulty":"A1|B1|C1","source":"personal|global"}
-```
-
-`/api/import/words` принимает multipart form с полями `file` и `topic`. Поддерживаются `.json`, `.txt`, `.csv`; строки можно передавать в формате `word | translation | explanation | example | note | level | topic`.
-
-Если фронтенд открыт внутри Telegram WebApp, он передает `X-Telegram-User-Id`. В обычном браузере используется `API_DEFAULT_TELEGRAM_USER_ID`.
-
-Для массового перевода `lexical_items` без `translation` через OpenAI включи translation loop в combined worker или запусти dedicated `translation-worker`:
-
-```env
-TRANSLATION_ENABLED=true
-OPENAI_TRANSLATION_MODEL=gpt-5.4-nano
-TRANSLATION_WORKERS=4
-TRANSLATION_BATCH_SIZE=50
-TRANSLATION_POLL_INTERVAL=1m
-TRANSLATION_SOURCE_LANG=en
-TRANSLATION_TARGET_LANG=ru
-```
-
-`TRANSLATION_ENABLED=true` означает автозапуск translation loop при старте combined worker-процесса. Даже если автозапуск выключен, loop можно включать и выключать без рестарта через control endpoint:
+Optional workers:
 
 ```bash
-curl -X POST http://127.0.0.1:8081/translation-worker/start
-curl http://127.0.0.1:8081/translation-worker/status
-curl -X POST http://127.0.0.1:8081/translation-worker/stop
+docker compose --profile translation up -d translation-worker
+docker compose --profile combined up -d worker
+docker compose --profile ingest up ingest-json
 ```
 
-`/translation-worker/status` возвращает JSON: running-флаг, время последнего старта/остановки, последнюю ошибку, настройки batch/shards и счетчики переведенных, пропущенных и outbox-элементов.
+## Embedding Dimensions
 
-Каждая goroutine получает свой shard базы. OpenAI rate limits обрабатываются как обычные ошибки запроса: элемент остается в outbox с отложенной повторной попыткой или будет подобран следующим polling-циклом.
-После сохранения перевода обычный reindexer переиндексирует изменившийся `lexical_item`.
-
-## JSON corpus ingestion
-
-Для больших JSON-дампов есть отдельный backend entrypoint. Он не связан с Telegram: ты запускаешь его осознанно, когда хочешь пополнить общую базу.
-
-Разово импортировать файл:
+The default embedding size is `1024` because pgvector HNSW indexes have practical dimension limits. If the configured embedding dimension changes after the database has already been initialized, rebuild the semantic index:
 
 ```bash
-go run ./cmd/ingest-json \
-  --file result.json \
-  --source "game dump" \
-  --type dialogue \
-  --language en \
-  --topic dialogue \
-  --batch 64
+docker compose exec postgres psql -U dictionary -d dictionary -c "DROP TABLE IF EXISTS embeddings;"
 ```
 
-Запустить как отдельный ingestion worker и просто складывать `.json` файлы в директорию:
+This does not delete source vocabulary data. It only removes the rebuildable vector index.
+
+## Tests
+
+Run backend tests:
 
 ```bash
-mkdir -p data/ingest
-
-go run ./cmd/ingest-json \
-  --dir data/ingest \
-  --type dialogue \
-  --language en \
-  --topic dialogue \
-  --batch 64 \
-  --poll 10s
+go test ./...
 ```
 
-Docker-вариант ingestion worker:
+Run frontend build checks:
 
 ```bash
-mkdir -p data/ingest
-docker compose --profile ingest up -d ingest-json
+cd frontend
+npm run build
 ```
-
-После успешной обработки файл переедет в `data/ingest/_processed`; после ошибки - в `data/ingest/_failed`.
-
-Что он делает:
-
-- читает строковые значения из JSON;
-- сохраняет каждую нормальную строку как `text_chunks`, чтобы потом использовать реальные предложения в упражнениях;
-- вытаскивает отдельные английские слова в `lexical_items`;
-- строит embeddings для `text_chunk` и `lexical_item`;
-- пишет в обычные таблицы как source of truth, а `embeddings` использует только как semantic index.
-
-Повторный запуск с тем же `--source`, `--type` и `--language` идемпотентен: `content_source` и `text_chunks` получают стабильные идентификаторы/хеши, поэтому один и тот же дамп не должен плодить дубли.
-
-## Logs
-
-Все Telegram-взаимодействия логируются в stdout как structured slog event `telegram interaction`.
-Ключевые поля:
-
-- `telegram_user_id`, `username`, `user_id`
-- `operation`
-- `query`
-- `word`
-- `translation`
-- `result_count`
-- `duration_ms`
-- `status`
-- `error`
-
-Пример:
-
-```text
-msg="telegram interaction" status=ok operation=add username=... word=empty translation=пустой duration_ms=42
-```
-
-Архитектура потока:
-
-```text
-Telegram adapter
--> app/commands AddWord/SearchWords
--> ports WordRepository/EmbeddingService/VectorIndex
--> infra postgres/openai
-```
-
-`word_entries` остается source of truth. Таблица `embeddings` является пересоздаваемым semantic index.
