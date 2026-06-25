@@ -1,0 +1,7 @@
+.git
+.idea
+.env
+data
+bin
+tmp
+mymemory-proxies.toml

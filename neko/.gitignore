@@ -1,0 +1,5 @@
+sessions/*
+!sessions/.gitkeep
+profile/
+__pycache__/
+.venv/

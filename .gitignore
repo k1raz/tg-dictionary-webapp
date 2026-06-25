@@ -1,0 +1,7 @@
+.env
+.idea
+/.idea/dictionary-tg.iml
+/.idea/vcs.xml
+/.idea/go.imports.xml
+/.idea/modules.xml
+mymemory-proxies.toml

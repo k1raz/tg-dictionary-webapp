@@ -1,0 +1,140 @@
+name: dictionary-tg
+
+x-app: &app
+  build:
+    context: .
+  image: dictionary-tg:local
+  environment: &app_environment
+    DATABASE_URL: postgres://${POSTGRES_USER:-dictionary}:${POSTGRES_PASSWORD:-dictionary}@postgres:5432/${POSTGRES_DB:-dictionary}?sslmode=disable
+    REDIS_ADDR: redis:6379
+    OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY is required}
+    OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+    OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
+    EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+    OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-gpt-5.4-mini}
+    OPENAI_FAST_MODEL: ${OPENAI_FAST_MODEL:-gpt-5.4-nano}
+    OPENAI_TRANSLATION_MODEL: ${OPENAI_TRANSLATION_MODEL:-gpt-5.4-nano}
+    OPENAI_HTTP_TIMEOUT: ${OPENAI_HTTP_TIMEOUT:-90s}
+    REINDEX_INTERVAL: ${REINDEX_INTERVAL:-10m}
+    REINDEX_LIMIT: ${REINDEX_LIMIT:-500}
+    EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-32}
+    WORD_ENRICHMENT_STREAM: ${WORD_ENRICHMENT_STREAM:-word_enrichment_jobs}
+    WORD_ENRICHMENT_GROUP: ${WORD_ENRICHMENT_GROUP:-word_enrichment_workers}
+  depends_on: &app_depends_on
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: dictionary-tg-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dictionary}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-dictionary}
+    volumes:
+      - dictionary-tg-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: dictionary-tg-redis
+    volumes:
+      - dictionary-tg-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  bot:
+    <<: *app
+    container_name: dictionary-tg-bot
+    command: ["/app/bot"]
+    environment:
+      <<: *app_environment
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
+
+  api:
+    <<: *app
+    container_name: dictionary-tg-api
+    command: ["/app/api"]
+    environment:
+      <<: *app_environment
+      API_ADDR: 0.0.0.0:8080
+      API_DEFAULT_TELEGRAM_USER_ID: ${API_DEFAULT_TELEGRAM_USER_ID:-1}
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  reindex-worker:
+    <<: *app
+    container_name: dictionary-tg-reindex-worker
+    command: ["/app/reindex-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  enrichment-worker:
+    <<: *app
+    container_name: dictionary-tg-enrichment-worker
+    command: ["/app/enrichment-worker"]
+
+  translation-worker:
+    <<: *app
+    profiles: ["translation"]
+    container_name: dictionary-tg-translation-worker
+    command: ["/app/translation-worker"]
+    environment:
+      <<: *app_environment
+      TRANSLATION_WORKERS: ${TRANSLATION_WORKERS:-4}
+      TRANSLATION_BATCH_SIZE: ${TRANSLATION_BATCH_SIZE:-50}
+      TRANSLATION_POLL_INTERVAL: ${TRANSLATION_POLL_INTERVAL:-1m}
+      TRANSLATION_SOURCE_LANG: ${TRANSLATION_SOURCE_LANG:-en}
+      TRANSLATION_TARGET_LANG: ${TRANSLATION_TARGET_LANG:-ru}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ingest-json:
+    <<: *app
+    profiles: ["ingest"]
+    container_name: dictionary-tg-ingest-json
+    command: ["/app/ingest-json", "--dir", "/data/ingest", "--type", "dialogue", "--language", "en", "--topic", "dialogue", "--batch", "64", "--poll", "10s"]
+    volumes:
+      - ./data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    <<: *app
+    profiles: ["combined"]
+    container_name: dictionary-tg-worker
+    command: ["/app/worker"]
+    environment:
+      <<: *app_environment
+      WORKER_CONTROL_ADDR: 0.0.0.0:8081
+      TRANSLATION_ENABLED: ${TRANSLATION_ENABLED:-false}
+      TRANSLATION_WORKERS: ${TRANSLATION_WORKERS:-4}
+      TRANSLATION_BATCH_SIZE: ${TRANSLATION_BATCH_SIZE:-50}
+      TRANSLATION_POLL_INTERVAL: ${TRANSLATION_POLL_INTERVAL:-1m}
+      TRANSLATION_SOURCE_LANG: ${TRANSLATION_SOURCE_LANG:-en}
+      TRANSLATION_TARGET_LANG: ${TRANSLATION_TARGET_LANG:-ru}
+    ports:
+      - "127.0.0.1:8081:8081"
+
+volumes:
+  dictionary-tg-postgres:
+  dictionary-tg-redis:

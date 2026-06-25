@@ -1,0 +1,51 @@
+name: neko-automation
+
+services:
+  neko:
+    image: ${NEKO_IMAGE:-ghcr.io/m1k1o/neko/chromium:latest}
+    container_name: neko-chromium
+    shm_size: "2gb"
+    environment:
+      NEKO_DESKTOP_SCREEN: ${NEKO_SCREEN:-1920x1080@30}
+      NEKO_MEMBER_PROVIDER: file
+      NEKO_MEMBER_FILE_PATH: /opt/neko/members.json
+      NEKO_MEMBER_FILE_HASH: "true"
+      NEKO_SESSION_FILE: /opt/neko/sessions/sessions.json
+      NEKO_SESSION_API_TOKEN: ${NEKO_SESSION_API_TOKEN:?NEKO_SESSION_API_TOKEN is required}
+      NEKO_SESSION_COOKIE_ENABLED: "false"
+      NEKO_WEBRTC_UDPMUX: ${NEKO_WEBRTC_MUX_PORT:-52100}
+      NEKO_WEBRTC_TCPMUX: ${NEKO_WEBRTC_MUX_PORT:-52100}
+      NEKO_WEBRTC_ICELITE: "1"
+      NEKO_WEBRTC_NAT1TO1: ${NEKO_WEBRTC_NAT1TO1:-}
+    ports:
+      - "${NEKO_HTTP_HOST:-127.0.0.1}:${NEKO_HTTP_PORT:-8080}:8080"
+      - "${NEKO_WEBRTC_MUX_PORT:-52100}:${NEKO_WEBRTC_MUX_PORT:-52100}/tcp"
+      - "${NEKO_WEBRTC_MUX_PORT:-52100}:${NEKO_WEBRTC_MUX_PORT:-52100}/udp"
+    volumes:
+      - ./members.json:/opt/neko/members.json
+      - ./sessions:/opt/neko/sessions
+      - neko-profile:/home/neko/.config/chromium
+      - ./supervisord.chromium.conf:/etc/neko/supervisord/chromium.conf:ro
+    restart: unless-stopped
+
+  automation:
+    image: python:3.12-slim
+    container_name: neko-python-automation
+    network_mode: "service:neko"
+    working_dir: /workspace
+    environment:
+      CDP_URL: http://127.0.0.1:9222
+      NEKO_SCRIPT: ${NEKO_SCRIPT:-/workspace/scripts/example.py}
+    volumes:
+      - ./scripts:/workspace/scripts
+      - ./requirements.txt:/workspace/requirements.txt:ro
+    entrypoint: ["/bin/sh", "-lc"]
+    command:
+      - pip install --no-cache-dir -r /workspace/requirements.txt && python "$${NEKO_SCRIPT}"
+    depends_on:
+      - neko
+    profiles:
+      - automation
+
+volumes:
+  neko-profile:
